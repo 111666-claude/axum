@@ -1,8 +1,10 @@
 //! Serve services.
 
 pub use tower_serve::{
-    serve, ConnLimiter, ConnLimiterIo, ConnectionLifetimeLimits, Executor, IncomingStream,
-    Listener, ListenerExt, MaxConnectionAge, Serve, TapIo, TokioExecutor, WithGracefulShutdown,
+    serve, ConnLimiter, ConnLimiterIo, ConnectionLifecycle, ConnectionLifecycleUnavailable,
+    ConnectionLifetimeLimits, Executor, IncomingStream, LifecyclePhase, LifecycleStream, Listener,
+    ListenerExt, MaxConnectionAge, Serve, TapIo, TerminalOutcome, TokioExecutor,
+    WithGracefulShutdown,
 };
 
 #[cfg(test)]

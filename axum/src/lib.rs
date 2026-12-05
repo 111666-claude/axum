@@ -599,6 +599,10 @@ pub use axum_macros::{debug_handler, debug_middleware};
 #[doc(inline)]
 pub use self::serve::serve;
 
+#[cfg(all(feature = "tokio", any(feature = "http1", feature = "http2")))]
+#[doc(inline)]
+pub use self::serve::{ConnectionLifecycle, LifecyclePhase, TerminalOutcome};
+
 pub use self::service_ext::ServiceExt;
 
 #[cfg(test)]

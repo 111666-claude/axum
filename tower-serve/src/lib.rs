@@ -15,10 +15,17 @@
 #[macro_use]
 mod macros;
 
+#[cfg(feature = "tokio")]
+mod lifecycle;
 mod listener;
 #[cfg(all(feature = "tokio", any(feature = "http1", feature = "http2")))]
 mod serve;
 
+#[cfg(feature = "tokio")]
+pub use self::lifecycle::{
+    ConnectionLifecycle, ConnectionLifecycleUnavailable, LifecyclePhase, LifecycleStream,
+    TerminalOutcome,
+};
 pub use self::listener::{ConnLimiter, ConnLimiterIo, Listener, ListenerExt, TapIo};
 #[cfg(all(feature = "tokio", any(feature = "http1", feature = "http2")))]
 pub use self::serve::{

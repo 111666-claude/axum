@@ -39,6 +39,10 @@ pub use self::{
 #[cfg(feature = "tokio")]
 pub use self::connect_info::ConnectInfo;
 
+#[doc(inline)]
+#[cfg(all(feature = "tokio", any(feature = "http1", feature = "http2")))]
+pub use crate::serve::{ConnectionLifecycle, LifecyclePhase, TerminalOutcome};
+
 #[doc(no_inline)]
 #[cfg(feature = "json")]
 pub use crate::Json;

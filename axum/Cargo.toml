@@ -36,6 +36,7 @@ allowed_external_types = [
     "http_body::*",
     "serde_core::*",
     "tokio::*",
+    "tokio_util::*",
 ]
 
 [features]
@@ -184,7 +185,7 @@ features = [
 
 [dev-dependencies]
 anyhow = "1.0"
-axum-extra = { path = "../axum-extra", features = ["typed-header"] }
+axum-extra = { path = "../axum-extra", features = ["typed-header", "file-stream"] }
 axum-macros = { path = "../axum-macros", features = ["__private"] }
 hyper = { version = "1.1.0", features = ["client"] }
 quickcheck = "1.0"
@@ -196,6 +197,7 @@ time = { version = "0.3", features = ["serde-human-readable"] }
 tokio = { package = "tokio", version = "1.44.2", features = ["macros", "rt", "rt-multi-thread", "net", "test-util"] }
 tokio-stream = "0.1"
 tokio-tungstenite = "0.30.0"
+tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.20", features = ["json"] }
 uuid = { version = "1.0", features = ["serde", "v4"] }

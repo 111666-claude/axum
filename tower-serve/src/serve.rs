@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 use tower_service::Service;
 
+use crate::lifecycle::{ConnectionLifecycle, LifecycleBody, TerminalOutcome};
 use crate::listener::Listener;
 
 /// Serve the service with the supplied listener.
@@ -113,7 +114,7 @@ where
     S::Future: Send,
     B: HttpBody + Send + 'static,
     B::Data: Send,
-    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+    B::Error: Into<Box<dyn StdError + Send + Sync>> + Debug,
 {
     Serve {
         listener,
@@ -512,7 +513,7 @@ where
     S::Future: Send,
     B: HttpBody + Send + 'static,
     B::Data: Send,
-    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+    B::Error: Into<Box<dyn StdError + Send + Sync>> + Debug,
     E: Executor,
 {
     async fn run(self) -> ! {
@@ -577,7 +578,7 @@ where
     S::Future: Send,
     B: HttpBody + Send + 'static,
     B::Data: Send,
-    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+    B::Error: Into<Box<dyn StdError + Send + Sync>> + Debug,
     E: Executor,
 {
     type Output = Infallible;
@@ -647,7 +648,7 @@ where
     F: Future<Output = ()> + Send + 'static,
     B: HttpBody + Send + 'static,
     B::Data: Send,
-    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+    B::Error: Into<Box<dyn StdError + Send + Sync>> + Debug,
     E: Executor,
 {
     async fn run(self) {
@@ -745,7 +746,7 @@ where
     F: Future<Output = ()> + Send + 'static,
     B: HttpBody + Send + 'static,
     B::Data: Send,
-    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+    B::Error: Into<Box<dyn StdError + Send + Sync>> + Debug,
     E: Executor,
 {
     type Output = ();
@@ -770,6 +771,7 @@ where
     }
 }
 
+#[allow(clippy::redundant_clone)] // the per-response lifecycle handle is an Arc clone required by the FnMut mapping
 async fn handle_connection<L, M, S, B, E>(
     make_service: &mut M,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -787,13 +789,20 @@ async fn handle_connection<L, M, S, B, E>(
     S::Future: Send,
     B: HttpBody + Send + 'static,
     B::Data: Send,
-    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+    B::Error: Into<Box<dyn StdError + Send + Sync>> + Debug,
     E: Executor,
 {
     let connection_lifetime_limits = connection_lifetime_limits.clone();
     let io = TokioIo::new(io);
 
     trace!("connection {remote_addr:?} accepted");
+
+    // One lifecycle per connection, shared with every request on it. It is
+    // inserted into request extensions so handlers and the WebSocket upgrade
+    // path can bind background work and stream cancellation to it.
+    let lifecycle = ConnectionLifecycle::new();
+    let lifecycle_for_request = lifecycle.clone();
+    let lifecycle_for_body = lifecycle.clone();
 
     make_service
         .ready()
@@ -807,7 +816,17 @@ async fn handle_connection<L, M, S, B, E>(
         })
         .await
         .unwrap_or_else(|err| match err {})
-        .map_request(|req: Request<Incoming>| req.map(Body::new));
+        .map_request(move |mut req: Request<Incoming>| {
+            req.extensions_mut().insert(lifecycle_for_request.clone());
+            req.map(Body::new)
+        })
+        .map_response(move |response: Response<B>| {
+            // One handle per response; the outer closure may serve multiple
+            // requests on a keep-alive connection, so clone the shared Arc here
+            // and move the clone into the one-shot body mapping.
+            let lifecycle = lifecycle_for_body.clone();
+            response.map(move |body| LifecycleBody::new(body, lifecycle))
+        });
 
     let hyper_service = TowerToHyperService::new(tower_service);
     let close_rx = close_rx.clone();
@@ -840,7 +859,7 @@ async fn handle_connection<L, M, S, B, E>(
         let mut timer = pin!(sleep_or_pending(max_age));
         let mut age_fired = false;
 
-        loop {
+        let final_outcome = loop {
             match select(
                 conn.as_mut(),
                 select(signal_closed.as_mut(), timer.as_mut()),
@@ -848,10 +867,15 @@ async fn handle_connection<L, M, S, B, E>(
             .await
             {
                 Either::Left((result, _)) => {
-                    if let Err(_err) = result {
+                    if let Err(_err) = &result {
                         trace!("failed to serve connection: {_err:#}");
+                        // A transport error (including a client abort that the
+                        // connection driver surfaced) is a failed connection.
+                        // Session handlers may already have recorded a more
+                        // specific outcome on the lifecycle.
+                        break TerminalOutcome::Failed;
                     }
-                    break;
+                    break TerminalOutcome::Success;
                 }
                 Either::Right((Either::Left(((), _)), _)) => {
                     trace!("signal received in task, starting graceful shutdown");
@@ -865,9 +889,18 @@ async fn handle_connection<L, M, S, B, E>(
                 }
                 Either::Right((Either::Right(_), _)) => {
                     trace!("max connection age grace period elapsed, closing connection");
-                    break;
+                    break TerminalOutcome::Cancelled;
                 }
             }
+        };
+
+        // Bind the connection's end to the same lifecycle exposed to handlers:
+        // unless a WebSocket upgrade claimed the lifecycle (the HTTP/1 driver
+        // hands the upgraded socket off and then finishes), close it now so
+        // every task or stream bound to its token stops. The session handler
+        // may already have recorded a more specific terminal outcome.
+        if !lifecycle.upgrade_claimed() {
+            lifecycle.finish(final_outcome);
         }
 
         drop(close_rx);

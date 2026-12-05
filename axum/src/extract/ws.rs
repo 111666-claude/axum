@@ -168,6 +168,7 @@ use tokio_tungstenite::{
     },
     WebSocketStream,
 };
+use tower_serve::{ConnectionLifecycle, TerminalOutcome};
 
 /// Extractor for establishing WebSocket connections.
 ///
@@ -189,6 +190,10 @@ pub struct WebSocketUpgrade<F = DefaultOnFailedUpgrade> {
     on_upgrade: hyper::upgrade::OnUpgrade,
     on_failed_upgrade: F,
     sec_websocket_protocol: BTreeSet<HeaderValue>,
+    /// The connection lifecycle injected by `axum::serve`, when the upgrade is
+    /// served through it. Used to bind the detached upgrade task and the
+    /// session's background work to the connection's cancellation.
+    lifecycle: Option<ConnectionLifecycle>,
 }
 
 impl<F> std::fmt::Debug for WebSocketUpgrade<F> {
@@ -198,6 +203,7 @@ impl<F> std::fmt::Debug for WebSocketUpgrade<F> {
             .field("protocol", &self.protocol)
             .field("sec_websocket_key", &self.sec_websocket_key)
             .field("sec_websocket_protocol", &self.sec_websocket_protocol)
+            .field("lifecycle", &self.lifecycle)
             .finish_non_exhaustive()
     }
 }
@@ -386,6 +392,7 @@ impl<F> WebSocketUpgrade<F> {
             on_upgrade: self.on_upgrade,
             on_failed_upgrade: callback,
             sec_websocket_protocol: self.sec_websocket_protocol,
+            lifecycle: self.lifecycle,
         }
     }
 
@@ -401,14 +408,26 @@ impl<F> WebSocketUpgrade<F> {
         let on_upgrade = self.on_upgrade;
         let config = self.config;
         let on_failed_upgrade = self.on_failed_upgrade;
+        let lifecycle = self.lifecycle;
 
         let protocol = self.protocol.clone();
+
+        // The upgrade response is being committed. Claim the connection
+        // lifecycle so the connection driver does not close it when its
+        // HTTP/1 upgrade handoff completes: this spawned task owns the session
+        // until the user callback returns and drives the lifecycle to `Closed`.
+        if let Some(lifecycle) = &lifecycle {
+            lifecycle.claim_upgrade();
+        }
 
         tokio::spawn(async move {
             let upgraded = match on_upgrade.await {
                 Ok(upgraded) => upgraded,
                 Err(err) => {
                     on_failed_upgrade.call(Error::new(err));
+                    if let Some(lifecycle) = &lifecycle {
+                        lifecycle.finish(TerminalOutcome::Failed);
+                    }
                     return;
                 }
             };
@@ -421,7 +440,37 @@ impl<F> WebSocketUpgrade<F> {
                 inner: socket,
                 protocol,
             };
-            callback(socket).await;
+
+            let Some(lifecycle) = lifecycle else {
+                // Served outside `axum::serve` (e.g. an in-process test): keep
+                // the historical detached-task behavior.
+                callback(socket).await;
+                return;
+            };
+
+            lifecycle.mark_open();
+
+            // Run the user callback under the same lifecycle as the upgrade
+            // and the connection. `run_until_cancelled` aborts the callback
+            // (dropping the WebSocket and its IO) if the lifecycle is cancelled
+            // externally (server force-close or application-driven
+            // cancellation). When the callback returns on its own — typically
+            // because `recv` observed the client closing — close the lifecycle
+            // so every task bound to its token (event sources, ping timers)
+            // stops instead of outliving the reader.
+            let session = callback(socket);
+            let token = lifecycle.token();
+            let cancelled = token.run_until_cancelled(session).await.is_none();
+
+            lifecycle.begin_closing();
+            let outcome = lifecycle.terminal_outcome().unwrap_or_else(|| {
+                if cancelled || token.is_cancelled() {
+                    TerminalOutcome::Cancelled
+                } else {
+                    TerminalOutcome::Success
+                }
+            });
+            lifecycle.finish(outcome);
         });
 
         let mut response = if let Some(sec_websocket_key) = &self.sec_websocket_key {
@@ -543,6 +592,11 @@ where
             .remove::<hyper::upgrade::OnUpgrade>()
             .ok_or(ConnectionNotUpgradable)?;
 
+        // Present when the request is served by `axum::serve`/`tower-serve`;
+        // absent for in-process `oneshot` usage, where `on_upgrade` keeps the
+        // historical detached-task behavior.
+        let lifecycle = parts.extensions.get::<ConnectionLifecycle>().cloned();
+
         let sec_websocket_protocol = parts
             .headers
             .get_all(header::SEC_WEBSOCKET_PROTOCOL)
@@ -561,6 +615,7 @@ where
             on_upgrade,
             sec_websocket_protocol,
             on_failed_upgrade: DefaultOnFailedUpgrade,
+            lifecycle,
         })
     }
 }
