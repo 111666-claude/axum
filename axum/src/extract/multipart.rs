@@ -474,6 +474,37 @@ mod tests {
     }
 
     #[crate::test]
+    async fn field_error_keeps_stable_source_and_status() {
+        use http_body_util::BodyExt as _;
+
+        // A truncated multipart stream is a protocol-level `multer` error that
+        // maps to 400 and keeps the original multer error as its source.
+        let truncated = MultipartError::from_multer(multer::Error::IncompleteStream);
+        assert_eq!(truncated.status(), StatusCode::BAD_REQUEST);
+        let source = std::error::Error::source(&truncated).expect("MultipartError has a source");
+        assert!(source.downcast_ref::<multer::Error>().is_some());
+
+        // A body-limit failure arrives as `multer::Error::StreamReadFailed`
+        // wrapping the http-body-util limit error (possibly behind axum error
+        // layers). The status/body mapping must stay 413 with the stable
+        // "Request payload is too large" text and the multer source intact.
+        let mut limited = http_body_util::Limited::new(
+            http_body_util::Full::new(Bytes::from_static(b"abcdef")),
+            2,
+        );
+        let limit_err = limited
+            .frame()
+            .await
+            .expect("frame yields a frame")
+            .expect_err("body exceeds the 2-byte limit");
+        let wrapped = MultipartError::from_multer(multer::Error::StreamReadFailed(limit_err));
+        assert_eq!(wrapped.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(wrapped.body_text(), "Request payload is too large");
+        let source = std::error::Error::source(&wrapped).expect("MultipartError has a source");
+        assert!(source.downcast_ref::<multer::Error>().is_some());
+    }
+
+    #[crate::test]
     async fn optional_multipart() {
         const BYTES: &[u8] = "<!doctype html><title>🦀</title>".as_bytes();
 

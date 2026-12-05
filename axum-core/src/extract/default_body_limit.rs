@@ -85,6 +85,28 @@ pub(crate) enum DefaultBodyLimitKind {
     Limit(usize),
 }
 
+/// Default request body limit for extractors that buffer the body, when no
+/// [`DefaultBodyLimit`] layer or [`DefaultBodyLimit::apply`] configured one:
+/// 2 MiB.
+pub(crate) const DEFAULT_BODY_LIMIT: usize = 2_097_152; // 2 mb
+
+/// Resolve the effective buffering limit from the request extensions.
+///
+/// Returns `None` when the default limit was explicitly disabled
+/// ([`DefaultBodyLimitKind::Disable`]); otherwise the configured limit, or
+/// [`DEFAULT_BODY_LIMIT`] when no limit was configured.
+///
+/// This is the single resolution used by both
+/// [`RequestExt::with_limited_body`](crate::ext_traits::RequestExt::with_limited_body)
+/// and the terminal body accumulator so the two cannot drift.
+pub(crate) fn effective_body_limit(extensions: &http::Extensions) -> Option<usize> {
+    match extensions.get::<DefaultBodyLimitKind>().copied() {
+        Some(DefaultBodyLimitKind::Disable) => None,
+        Some(DefaultBodyLimitKind::Limit(limit)) => Some(limit),
+        None => Some(DEFAULT_BODY_LIMIT),
+    }
+}
+
 impl DefaultBodyLimit {
     /// Disable the default request body limit.
     ///

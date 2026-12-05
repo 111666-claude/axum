@@ -54,6 +54,7 @@ tracing = { version = "0.1.37", default-features = false, optional = true }
 axum = { path = "../axum", features = ["__private"] }
 axum-extra = { path = "../axum-extra", features = ["typed-header"] }
 axum-macros = { path = "../axum-macros", features = ["__private"] }
+futures-util = "0.3"
 hyper = "1.0.0"
 serde = { version = "1.0.200", features = ["derive"] }
 tokio = { version = "1.25.0", features = ["macros"] }

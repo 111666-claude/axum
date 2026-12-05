@@ -1,8 +1,9 @@
-use super::{rejection::*, FromRequest, FromRequestParts, Request};
-use crate::{body::Body, RequestExt};
-use bytes::{BufMut, Bytes, BytesMut};
+use super::{
+    accumulate_body, effective_body_limit, rejection::*, FromRequest, FromRequestParts, Request,
+};
+use crate::body::Body;
+use bytes::{Bytes, BytesMut};
 use http::{request::Parts, Extensions, HeaderMap, Method, Uri, Version};
-use http_body_util::BodyExt;
 use std::convert::Infallible;
 
 impl<S> FromRequest<S> for Request
@@ -73,29 +74,12 @@ where
     type Rejection = BytesRejection;
 
     async fn from_request(req: Request, _: &S) -> Result<Self, Self::Rejection> {
-        let mut body = req.into_limited_body();
-        #[allow(clippy::use_self)]
-        let mut bytes = BytesMut::new();
-        body_to_bytes_mut(&mut body, &mut bytes).await?;
-        Ok(bytes)
+        let limit = effective_body_limit(req.extensions());
+        let acc = accumulate_body(req.into_body(), limit)
+            .await
+            .map_err(FailedToBufferBody::from_err)?;
+        Ok(acc.into_bytes_mut())
     }
-}
-
-async fn body_to_bytes_mut(body: &mut Body, bytes: &mut BytesMut) -> Result<(), BytesRejection> {
-    while let Some(frame) = body
-        .frame()
-        .await
-        .transpose()
-        .map_err(FailedToBufferBody::from_err)?
-    {
-        let Ok(data) = frame.into_data() else {
-            // Match `Bytes` by ignoring non-data frames until the body ends.
-            continue;
-        };
-        bytes.put(data);
-    }
-
-    Ok(())
 }
 
 impl<S> FromRequest<S> for Bytes
@@ -105,14 +89,11 @@ where
     type Rejection = BytesRejection;
 
     async fn from_request(req: Request, _: &S) -> Result<Self, Self::Rejection> {
-        let bytes = req
-            .into_limited_body()
-            .collect()
+        let limit = effective_body_limit(req.extensions());
+        let acc = accumulate_body(req.into_body(), limit)
             .await
-            .map_err(FailedToBufferBody::from_err)?
-            .to_bytes();
-
-        Ok(bytes)
+            .map_err(FailedToBufferBody::from_err)?;
+        Ok(acc.into_bytes())
     }
 }
 

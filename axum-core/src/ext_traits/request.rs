@@ -1,5 +1,5 @@
 use crate::body::Body;
-use crate::extract::{DefaultBodyLimitKind, FromRequest, FromRequestParts, Request};
+use crate::extract::{effective_body_limit, FromRequest, FromRequestParts, Request};
 use std::future::Future;
 
 mod sealed {
@@ -294,41 +294,82 @@ impl RequestExt for Request {
         E: FromRequestParts<S> + 'static,
         S: Send + Sync,
     {
-        let mut req = Request::new(());
-        *req.version_mut() = self.version();
-        *req.method_mut() = self.method().clone();
-        *req.uri_mut() = self.uri().clone();
-        *req.headers_mut() = std::mem::take(self.headers_mut());
-        *req.extensions_mut() = std::mem::take(self.extensions_mut());
-        let (mut parts, ()) = req.into_parts();
-
-        let result = E::from_request_parts(&mut parts, state).await;
-
-        *self.version_mut() = parts.version;
-        *self.method_mut() = parts.method.clone();
-        *self.uri_mut() = parts.uri.clone();
-        *self.headers_mut() = std::mem::take(&mut parts.headers);
-        *self.extensions_mut() = std::mem::take(&mut parts.extensions);
-
+        // Move the parts the extractor is allowed to mutate into a working
+        // `Parts` and restore them through a drop guard. A plain take/copy-back
+        // only restored after the await, so cancelling the extraction future
+        // (dropping it while pending, e.g. via `select!` or a timeout) left the
+        // caller's request with empty headers and extensions. The guard runs
+        // on cancellation too, writing the extractor's changes back.
+        let mut restore = PartsRestore::new(self);
+        let result = E::from_request_parts(restore.parts_mut(), state).await;
+        restore.commit();
         result
     }
 
     fn with_limited_body(self) -> Request {
         // update docs in `axum-core/src/extract/default_body_limit.rs` and
         // `axum/src/docs/extract.md` if this changes
-        const DEFAULT_LIMIT: usize = 2_097_152; // 2 mb
-
-        match self.extensions().get::<DefaultBodyLimitKind>().copied() {
-            Some(DefaultBodyLimitKind::Disable) => self,
-            Some(DefaultBodyLimitKind::Limit(limit)) => {
-                self.map(|b| Body::new(http_body_util::Limited::new(b, limit)))
-            }
-            None => self.map(|b| Body::new(http_body_util::Limited::new(b, DEFAULT_LIMIT))),
+        match effective_body_limit(self.extensions()) {
+            None => self,
+            Some(limit) => self.map(|b| Body::new(http_body_util::Limited::new(b, limit))),
         }
     }
 
     fn into_limited_body(self) -> Body {
         self.with_limited_body().into_body()
+    }
+}
+
+/// Keeps the request's [`http::request::Parts`] alive across a parts extraction
+/// and guarantees they are written back to the original request exactly once:
+/// either explicitly via [`PartsRestore::commit`] after the extraction
+/// finishes, or from [`Drop`] if the extracting future is cancelled.
+struct PartsRestore<'a> {
+    target: &'a mut Request,
+    parts: http::request::Parts,
+    committed: bool,
+}
+
+impl<'a> PartsRestore<'a> {
+    fn new(target: &'a mut Request) -> Self {
+        let mut placeholder = Request::new(());
+        *placeholder.version_mut() = target.version();
+        *placeholder.method_mut() = target.method().clone();
+        *placeholder.uri_mut() = target.uri().clone();
+        *placeholder.headers_mut() = std::mem::take(target.headers_mut());
+        *placeholder.extensions_mut() = std::mem::take(target.extensions_mut());
+        let (parts, ()) = placeholder.into_parts();
+        Self {
+            target,
+            parts,
+            committed: false,
+        }
+    }
+
+    fn parts_mut(&mut self) -> &mut http::request::Parts {
+        &mut self.parts
+    }
+
+    /// Write the working parts back and disarm the drop guard.
+    fn commit(mut self) {
+        self.write_back();
+        self.committed = true;
+    }
+
+    fn write_back(&mut self) {
+        *self.target.version_mut() = self.parts.version;
+        *self.target.method_mut() = self.parts.method.clone();
+        *self.target.uri_mut() = self.parts.uri.clone();
+        *self.target.headers_mut() = std::mem::take(&mut self.parts.headers);
+        *self.target.extensions_mut() = std::mem::take(&mut self.parts.extensions);
+    }
+}
+
+impl Drop for PartsRestore<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.write_back();
+        }
     }
 }
 
@@ -397,6 +438,68 @@ mod tests {
 
         assert_eq!(extracted_state, state);
         assert_eq!(req.headers()["x-foo"], "foo");
+    }
+
+    /// Polls a parts extraction once and drops its future (simulating
+    /// cancellation, e.g. a `select!` or timeout giving up). The request's
+    /// own parts must survive with the extractor's already-applied changes;
+    /// the old take/restore implementation left the original request with
+    /// empty headers and extensions because the restoration after the await
+    /// never ran.
+    #[test]
+    fn extract_parts_cancellation_keeps_request_parts() {
+        use http::header::HeaderValue;
+        use std::convert::Infallible;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct PartsMarker;
+
+        struct PendingPartsExtractor;
+
+        impl<S> FromRequestParts<S> for PendingPartsExtractor
+        where
+            S: Send + Sync,
+        {
+            type Rejection = Infallible;
+
+            async fn from_request_parts(
+                parts: &mut http::request::Parts,
+                _state: &S,
+            ) -> Result<Self, Self::Rejection> {
+                // Commit observable parts changes before the pending point.
+                parts
+                    .headers
+                    .insert("x-extracted", HeaderValue::from_static("yes"));
+                parts.extensions.insert(PartsMarker);
+                std::future::pending::<()>().await;
+                Ok(Self)
+            }
+        }
+
+        let mut req = Request::builder()
+            .header("x-keep", "kept")
+            .extension(PartsMarker)
+            .body(Body::empty())
+            .unwrap();
+
+        let fut = req.extract_parts_with_state::<PendingPartsExtractor, ()>(&());
+        let mut fut = Box::pin(fut);
+
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        drop(fut); // cancellation
+
+        assert_eq!(
+            req.headers().get("x-keep"),
+            Some(&HeaderValue::from_static("kept"))
+        );
+        assert_eq!(
+            req.headers().get("x-extracted"),
+            Some(&HeaderValue::from_static("yes"))
+        );
+        assert!(req.extensions().get::<PartsMarker>().is_some());
     }
 
     // this stuff just needs to compile

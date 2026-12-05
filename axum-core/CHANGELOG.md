@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **fixed:** `BodyDataStream` no longer reports invalid values in `Stream::size_hint` ([#3925])
 - **fixed:** `ForceStatusCode` now overrides the status even when response parts
   fail to convert ([#3934])
+- **fixed:** `RequestExt::extract_parts` and `extract_parts_with_state` restore
+  the request parts through a drop guard, so cancelling a pending extraction
+  (for example with `select!` or a timeout) no longer leaves the caller's
+  request with empty headers and extensions. The `Bytes` and `BytesMut`
+  extractors now buffer through one terminal, limit-aware reader: the body limit
+  is enforced while frames are pulled, a rejected or cancelled read stops
+  polling and drops the body stream, and the existing `BytesRejection` /
+  `FailedToBufferBody` categories and error sources are preserved.
 
 [#3721]: https://github.com/tokio-rs/axum/pull/3721
 [#3742]: https://github.com/tokio-rs/axum/pull/3742

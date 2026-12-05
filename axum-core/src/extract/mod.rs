@@ -11,13 +11,15 @@ use std::future::Future;
 
 pub mod rejection;
 
+mod body_buffer;
 mod default_body_limit;
 mod from_ref;
 mod option;
 mod request_parts;
 mod tuple;
 
-pub(crate) use self::default_body_limit::DefaultBodyLimitKind;
+pub(crate) use self::body_buffer::accumulate_body;
+pub(crate) use self::default_body_limit::effective_body_limit;
 pub use self::{
     default_body_limit::DefaultBodyLimit,
     from_ref::FromRef,
