@@ -9,8 +9,17 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 use super::{
-    future::RouteFuture, nested::NestedRootMarker, strip_prefix::StripPrefix, url_params, Endpoint,
-    MethodRouter, RootNestBehavior, Route, RouteId, NEST_TAIL_PARAM,
+    composite::{MergeConflict, MergeConflictKind, RouteEntry, RouterMergeError},
+    future::RouteFuture,
+    nested::NestedRootMarker,
+    strip_prefix::StripPrefix,
+    url_params,
+    Endpoint,
+    MethodRouter,
+    RootNestBehavior,
+    Route,
+    RouteId,
+    NEST_TAIL_PARAM,
 };
 
 pub(super) struct PathRouter<S> {
@@ -26,6 +35,20 @@ fn validate_path(path: &str) -> Result<(), &'static str> {
     }
 
     Ok(())
+}
+
+/// Map an internal composition error onto the structured [`MergeConflictKind`].
+///
+/// The internal errors are plain strings produced by this crate, so matching on
+/// their stable prefixes keeps the kind classification in one place.
+fn classify_conflict(message: &str) -> MergeConflictKind {
+    if message.starts_with("Overlapping method route") {
+        MergeConflictKind::Method
+    } else if message.starts_with("Cannot merge two") {
+        MergeConflictKind::Fallback
+    } else {
+        MergeConflictKind::Path
+    }
 }
 
 impl<S> PathRouter<S>
@@ -112,32 +135,66 @@ where
         Ok(())
     }
 
-    pub(super) fn merge(&mut self, other: Self) -> Result<(), Cow<'static, str>> {
-        let Self { routes, node } = other;
-
-        for (id, route) in routes.into_iter().enumerate() {
-            let route_id = RouteId(id);
-            let path = node
-                .route_id_to_path
-                .get(&route_id)
-                .expect("no path for route id. This is a bug in axum. Please file an issue");
-
-            match route {
-                Endpoint::MethodRouter(method_router) => self.route(path, method_router)?,
-                // `route_service` would wrap this `Route` in another `Route`
-                endpoint @ Endpoint::Route(_) => self.route_endpoint(path, endpoint)?,
-            }
-        }
-
-        Ok(())
+    /// Merge the routes of `other`, collecting every conflict instead of
+    /// stopping at the first one. `self` is only replaced once all entries
+    /// validate, so a failed merge leaves the router untouched.
+    pub(super) fn merge_checked(&mut self, other: Self) -> Result<(), RouterMergeError> {
+        let entries = self.merge_entries(other);
+        self.stage_and_commit(entries)
     }
 
-    pub(super) fn nest(
+    /// Collect the routes of `other` into entries that can be replayed onto this
+    /// router. This does not mutate `self`; it is the "build" half of an atomic
+    /// merge.
+    fn merge_entries(&self, other: Self) -> Vec<RouteEntry<S>> {
+        let Self { routes, node } = other;
+
+        routes
+            .into_iter()
+            .enumerate()
+            .map(|(id, endpoint)| {
+                let route_id = RouteId(id);
+                let path = node
+                    .route_id_to_path
+                    .get(&route_id)
+                    .expect("no path for route id. This is a bug in axum. Please file an issue")
+                    .clone();
+
+                RouteEntry::Route { path, endpoint }
+            })
+            .collect()
+    }
+
+    /// Nest `router` at `path_to_nest_at`, collecting every conflict and only
+    /// publishing once all entries validate, so a failed nest leaves the router
+    /// untouched.
+    pub(super) fn nest_checked(
         &mut self,
         path_to_nest_at: &str,
         router: Self,
         root_behavior: &RootNestBehavior<S>,
-    ) -> Result<(), Cow<'static, str>> {
+    ) -> Result<(), RouterMergeError> {
+        let entries = self
+            .nest_entries(path_to_nest_at, router, root_behavior)
+            .map_err(|msg| {
+                RouterMergeError::new(vec![MergeConflict::new(
+                    path_to_nest_at,
+                    MergeConflictKind::Path,
+                    msg.to_string(),
+                )])
+            })?;
+        self.stage_and_commit(entries)
+    }
+
+    /// Collect the routes produced by nesting `router` at `path_to_nest_at` into
+    /// entries, applying the prefix-stripping and nested-path layers. This does
+    /// not mutate `self`; it is the "build" half of an atomic nest.
+    fn nest_entries(
+        &self,
+        path_to_nest_at: &str,
+        router: Self,
+        root_behavior: &RootNestBehavior<S>,
+    ) -> Result<Vec<RouteEntry<S>>, Cow<'static, str>> {
         /// Like [`RootNestBehavior`] but with the explicit root endpoint handled.
         enum EmptiedRootNestBehavior {
             RootOnly,
@@ -149,9 +206,11 @@ where
 
         let Self { routes, node } = router;
 
+        let mut entries = Vec::new();
+
         let root_behavior = match root_behavior {
             RootNestBehavior::ExplicitRoot(endpoint) => {
-                self.add_nested_route(path_to_nest_at, prefix, "", endpoint.clone())?;
+                entries.push(nested_entry(prefix, path_to_nest_at, "", endpoint.clone()));
                 EmptiedRootNestBehavior::SlashOnly
             }
             RootNestBehavior::RootOnly => EmptiedRootNestBehavior::RootOnly,
@@ -169,48 +228,27 @@ where
             if &**inner_path == "/" {
                 match &root_behavior {
                     EmptiedRootNestBehavior::RootOnly => {
-                        self.add_nested_route(path_to_nest_at, prefix, "", endpoint)?;
+                        entries.push(nested_entry(prefix, path_to_nest_at, "", endpoint));
                     }
                     EmptiedRootNestBehavior::SlashOnly => {
-                        self.add_nested_route(path_to_nest_at, prefix, "/", endpoint)?;
+                        entries.push(nested_entry(prefix, path_to_nest_at, "/", endpoint));
                     }
                     EmptiedRootNestBehavior::RootAndSlash => {
-                        self.add_nested_route(path_to_nest_at, prefix, "", endpoint.clone())?;
-                        self.add_nested_route(path_to_nest_at, prefix, "/", endpoint)?;
+                        entries.push(nested_entry(prefix, path_to_nest_at, "", endpoint.clone()));
+                        entries.push(nested_entry(prefix, path_to_nest_at, "/", endpoint));
                     }
                 }
                 continue;
             }
 
-            self.add_nested_route(path_to_nest_at, prefix, inner_path, endpoint)?;
+            entries.push(RouteEntry::Nested {
+                prefix: prefix.to_owned(),
+                inner_path: inner_path.clone(),
+                endpoint: nested_endpoint(prefix, path_to_nest_at, endpoint),
+            });
         }
 
-        Ok(())
-    }
-
-    fn add_nested_route(
-        &mut self,
-        path_to_nest_at: &str,
-        prefix: &str,
-        inner_path: &str,
-        endpoint: Endpoint<S>,
-    ) -> Result<(), Cow<'static, str>> {
-        let path = path_for_nested_route(prefix, inner_path);
-
-        let layer = (
-            StripPrefix::layer(prefix),
-            SetNestedPath::layer(path_to_nest_at),
-        );
-        match endpoint.layer(layer) {
-            Endpoint::MethodRouter(method_router) => {
-                self.route(&path, method_router)?;
-            }
-            Endpoint::Route(route) => {
-                self.route_endpoint(&path, Endpoint::Route(route))?;
-            }
-        }
-
-        Ok(())
+        Ok(entries)
     }
 
     pub(super) fn nest_service<T>(
@@ -243,6 +281,63 @@ where
         self.route_endpoint(&format!("{prefix}/"), endpoint)?;
 
         Ok(())
+    }
+
+    /// Replay every staged entry against a throw-away clone of `self`.
+    ///
+    /// The live router is not touched until all entries validate, so a conflict
+    /// leaves `self` exactly as it was. Every detected conflict is collected.
+    fn stage_and_commit(
+        &mut self,
+        entries: Vec<RouteEntry<S>>,
+    ) -> Result<(), RouterMergeError> {
+        let mut tentative = self.clone();
+        let mut conflicts: Vec<MergeConflict> = Vec::new();
+
+        for entry in entries {
+            let path = entry.target_path();
+            if let Err(err) = tentative.apply_entry(entry) {
+                conflicts.push(MergeConflict::new(
+                    path,
+                    classify_conflict(&err),
+                    err.to_string(),
+                ));
+            }
+        }
+
+        if conflicts.is_empty() {
+            *self = tentative;
+            Ok(())
+        } else {
+            // `tentative` is dropped here; `self` was never mutated.
+            Err(RouterMergeError::new(conflicts))
+        }
+    }
+
+    /// Apply a single staged entry to this (tentative) router.
+    fn apply_entry(&mut self, entry: RouteEntry<S>) -> Result<(), Cow<'static, str>> {
+        match entry {
+            RouteEntry::Route { path, endpoint } => match endpoint {
+                Endpoint::MethodRouter(method_router) => self.route(&path, method_router),
+                // `route_service` would wrap this `Route` in another `Route`
+                endpoint @ Endpoint::Route(_) => self.route_endpoint(&path, endpoint),
+            },
+            RouteEntry::Nested {
+                prefix,
+                inner_path,
+                endpoint,
+            } => {
+                let path = path_for_nested_route(&prefix, &inner_path);
+                match endpoint {
+                    Endpoint::MethodRouter(method_router) => {
+                        self.route(&path, method_router)
+                    }
+                    endpoint @ Endpoint::Route(_) => {
+                        self.route_endpoint(&path, endpoint)
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn layer<L>(self, layer: L) -> Self
@@ -472,5 +567,40 @@ pub(crate) fn path_for_nested_route<'a>(prefix: &'a str, path: &'a str) -> Cow<'
     } else {
         debug_assert!(path.starts_with('/'));
         Cow::Owned(format!("{prefix}{path}"))
+    }
+}
+
+/// Apply the layers a nested route needs so requests see the stripped prefix
+/// and the path they were nested at.
+fn nested_endpoint<S>(
+    prefix: &str,
+    path_to_nest_at: &str,
+    endpoint: Endpoint<S>,
+) -> Endpoint<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let layer = (
+        StripPrefix::layer(prefix),
+        SetNestedPath::layer(path_to_nest_at),
+    );
+    endpoint.layer(layer)
+}
+
+/// Build a single nested entry for a route at `inner_path` inside the nested
+/// router.
+fn nested_entry<S>(
+    prefix: &str,
+    path_to_nest_at: &str,
+    inner_path: &str,
+    endpoint: Endpoint<S>,
+) -> RouteEntry<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    RouteEntry::Nested {
+        prefix: prefix.to_owned(),
+        inner_path: inner_path.into(),
+        endpoint: nested_endpoint(prefix, path_to_nest_at, endpoint),
     }
 }

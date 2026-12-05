@@ -31,6 +31,7 @@ use tower_service::Service;
 pub mod future;
 pub mod method_routing;
 
+mod composite;
 mod into_make_service;
 mod method_filter;
 mod nested;
@@ -45,6 +46,8 @@ pub(crate) mod url_params;
 pub use self::{
     into_make_service::IntoMakeService, method_filter::MethodFilter, nested::Nested, route::Route,
 };
+
+pub use self::composite::{MergeConflict, MergeConflictKind, RouterMergeError};
 
 pub use self::method_routing::{
     any, any_service, connect, connect_service, delete, delete_service, get, get_service, head,
@@ -205,8 +208,63 @@ where
     #[doc(alias = "scope")] // Some other libs like actix-web use this term
     #[track_caller]
     pub fn nest(self, path: &str, router: impl Into<Nested<S>>) -> Self {
+        // not using `unwrap`/`expect` to get a clean panic message + the right location
+        match self.nest_checked(path, router) {
+            Ok(router) => router,
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// Nest a [`Router`] at the given path, validating the whole combination
+    /// before publishing any of it.
+    ///
+    /// This is the fallible, non-panicking version of [`nest`](Self::nest). It
+    /// first builds the entire combined routing tree — applying the nesting
+    /// prefix and checking every path, method, fallback and state type — and
+    /// only publishes it once the whole tree is known to be valid.
+    ///
+    /// On conflict, the router the method was called on is returned unchanged
+    /// (the old routes keep handling requests) and a [`RouterMergeError`]
+    /// describing *every* conflict is produced. Because a failed call never
+    /// publishes anything, it is safe to retry: resubmitting the same payload
+    /// keeps producing the same result and never partially applies or
+    /// duplicates a route.
+    ///
+    /// State types are checked at compile time exactly as with
+    /// [`nest`](Self::nest); only route-level conflicts are reported at runtime.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use axum::{routing::get, Router};
+    ///
+    /// async fn users() {}
+    ///
+    /// let app = Router::new();
+    /// let team_routes = Router::new().route("/users", get(users));
+    ///
+    /// // publish the combined tree, or keep serving the old router on failure
+    /// let app = match app.nest_checked("/v1", team_routes) {
+    ///     Ok(app) => app,
+    ///     Err(err) => {
+    ///         for conflict in err.conflicts() {
+    ///             eprintln!("conflict at {}: {:?}", conflict.path(), conflict.kind());
+    ///         }
+    ///         return;
+    ///     }
+    /// };
+    /// # let _: Router = app;
+    /// ```
+    pub fn nest_checked(
+        self,
+        path: &str,
+        router: impl Into<Nested<S>>,
+    ) -> Result<Self, RouterMergeError> {
         if path.is_empty() || path == "/" {
-            panic!("Nesting at the root is no longer supported. Use merge instead.");
+            return Err(RouterMergeError::from_nest_path(
+                path,
+                "Nesting at the root is no longer supported. Use merge instead.",
+            ));
         }
 
         let (router, root) = router.into().into_inner();
@@ -220,16 +278,11 @@ where
             catch_all_fallback: _,
         } = router.into_inner();
 
-        tap_inner!(self, mut this => {
-            panic_on_err!(
-                this
-                    .path_router
-                    .nest(
-                        path,
-                        path_router,
-                        &root,
-                    )
-            );
+        let mut this = self.into_inner();
+        this.path_router.nest_checked(path, path_router, &root)?;
+        Ok(Router {
+            inner: Arc::new(this),
+            finalized: false,
         })
     }
 
@@ -341,6 +394,62 @@ where
     where
         R: Into<Self>,
     {
+        // not using `unwrap`/`expect` to get a clean panic message + the right location
+        match self.merge_checked(other) {
+            Ok(router) => router,
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// Merge two routers into one, validating the whole combination before
+    /// publishing any of it.
+    ///
+    /// This is the fallible, non-panicking version of [`merge`](Self::merge).
+    /// The entire combined routing tree — paths, methods, fallbacks and state
+    /// types — is validated first and published in a single step. On conflict
+    /// the router the method was called on is returned unchanged (it keeps
+    /// handling requests) and a [`RouterMergeError`] describing *every*
+    /// detected conflict is produced.
+    ///
+    /// A failed call publishes nothing, so it is safe to retry: resubmitting
+    /// the same payload keeps producing the same result and never partially
+    /// applies or duplicates a route. The method takes `self` by value and
+    /// leaves the original router untouched on error, which makes
+    /// `merge_checked` safe to call from retry logic or after a dropped
+    /// response. As with [`merge`](Self::merge), two routes that handle the
+    /// same method at the same path always conflict — handlers are not
+    /// compared for equality.
+    ///
+    /// State types are checked at compile time exactly as with
+    /// [`merge`](Self::merge); only route-level conflicts are reported at
+    /// runtime.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use axum::{routing::get, Router};
+    ///
+    /// async fn users_list() {}
+    ///
+    /// let app = Router::new();
+    /// let user_routes = Router::new().route("/users", get(users_list));
+    ///
+    /// // publish the combined tree, or keep serving the old router on failure
+    /// let app = match app.merge_checked(user_routes) {
+    ///     Ok(app) => app,
+    ///     Err(err) => {
+    ///         for conflict in err.conflicts() {
+    ///             eprintln!("conflict at {}: {:?}", conflict.path(), conflict.kind());
+    ///         }
+    ///         return;
+    ///     }
+    /// };
+    /// # let _: Router = app;
+    /// ```
+    pub fn merge_checked<R>(self, other: R) -> Result<Self, RouterMergeError>
+    where
+        R: Into<Self>,
+    {
         let other: Self = other.into();
         let RouterInner {
             path_router,
@@ -348,30 +457,46 @@ where
             catch_all_fallback,
         } = other.into_inner();
 
-        map_inner!(self, mut this => {
-            match (this.default_fallback, default_fallback) {
-                // other has a default fallback
-                // use the one from other
-                (_, true) => {}
-                // this has default fallback, other has a custom fallback
-                (true, false) => {
-                    this.default_fallback = false;
-                }
-                // both have a custom fallback, not allowed
-                (false, false) => {
-                    panic!("Cannot merge two `Router`s that both have a fallback")
-                }
-            };
+        let mut this = self.into_inner();
 
-            panic_on_err!(this.path_router.merge(path_router));
+        let mut conflicts = Vec::new();
 
-            this.catch_all_fallback = this
+        // Validate the fallback combination non-destructively so a failed merge
+        // leaves `this` (and therefore the original router) fully intact. A
+        // router only allows one custom fallback.
+        let fallback_conflict = !this.default_fallback && !default_fallback;
+        if fallback_conflict {
+            conflicts.push(MergeConflict::fallback(
+                "Cannot merge two `Router`s that both have a fallback",
+            ));
+        } else if this.default_fallback && !default_fallback {
+            // adopt the custom fallback from `other`; only committed on success
+            this.default_fallback = false;
+        }
+
+        // Paths, methods and per-path fallbacks are validated atomically inside
+        // `merge_checked`: it replays onto a clone and never mutates on failure.
+        if let Err(err) = this.path_router.merge_checked(path_router) {
+            conflicts.extend(err.into_conflicts());
+        }
+
+        if conflicts.is_empty() {
+            // Only consume the catch-all fallbacks once the whole combination is
+            // known to be valid, so no partial move survives an error path.
+            let merged = this
                 .catch_all_fallback
                 .merge(catch_all_fallback)
-                .unwrap_or_else(|| panic!("Cannot merge two `Router`s that both have a fallback"));
+                .expect("fallback conflict was detected above");
+            this.catch_all_fallback = merged;
 
-            this
-        })
+            Ok(Router {
+                inner: Arc::new(this),
+                finalized: false,
+            })
+        } else {
+            // `this` is dropped here; the original `self` is untouched.
+            Err(RouterMergeError::new(conflicts))
+        }
     }
 
     #[doc = include_str!("../docs/routing/layer.md")]
