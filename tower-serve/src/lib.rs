@@ -17,9 +17,16 @@ mod macros;
 
 mod listener;
 #[cfg(all(feature = "tokio", any(feature = "http1", feature = "http2")))]
+mod multi;
+#[cfg(all(feature = "tokio", any(feature = "http1", feature = "http2")))]
 mod serve;
 
 pub use self::listener::{ConnLimiter, ConnLimiterIo, Listener, ListenerExt, TapIo};
+#[cfg(all(feature = "tokio", any(feature = "http1", feature = "http2")))]
+pub use self::multi::{
+    bind_all, serve_many, DrainOutcome, GroupState, MultiServer, Ready, RunningMultiServer,
+    ServeMany,
+};
 #[cfg(all(feature = "tokio", any(feature = "http1", feature = "http2")))]
 pub use self::serve::{
     serve, ConnectionLifetimeLimits, Executor, IncomingStream, MaxConnectionAge, Serve,

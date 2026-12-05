@@ -1,8 +1,10 @@
 //! Serve services.
 
 pub use tower_serve::{
-    serve, ConnLimiter, ConnLimiterIo, ConnectionLifetimeLimits, Executor, IncomingStream,
-    Listener, ListenerExt, MaxConnectionAge, Serve, TapIo, TokioExecutor, WithGracefulShutdown,
+    bind_all, serve, serve_many, ConnLimiter, ConnLimiterIo, ConnectionLifetimeLimits,
+    DrainOutcome, Executor, GroupState, IncomingStream, Listener, ListenerExt, MaxConnectionAge,
+    MultiServer, Ready, RunningMultiServer, Serve, ServeMany, TapIo, TokioExecutor,
+    WithGracefulShutdown,
 };
 
 #[cfg(test)]
@@ -21,7 +23,9 @@ mod tests {
 
     #[cfg(unix)]
     use super::IncomingStream;
-    use super::{serve, ConnectionLifetimeLimits, ListenerExt, MaxConnectionAge};
+    use super::{
+        serve, serve_many, ConnectionLifetimeLimits, ListenerExt, MaxConnectionAge, Ready,
+    };
     #[cfg(unix)]
     use crate::extract::connect_info::Connected;
     use crate::{
@@ -205,6 +209,19 @@ mod tests {
         serve(TcpListener::bind(addr).await.unwrap(), router.clone())
             .connection_lifetime_limits(limits.clone())
             .with_executor(TestExecutor::new());
+
+        // The multi-listener transactional API coexists with the single-listener
+        // `serve` and accepts the same router/make-service plumbing.
+        let multi1 = TcpListener::bind(addr).await.unwrap();
+        let multi2 = TcpListener::bind(addr).await.unwrap();
+        serve_many(vec![multi1, multi2], router.clone());
+        serve_many(vec![TcpListener::bind(addr).await.unwrap()], router.clone())
+            .with_graceful_shutdown(std::future::pending());
+        serve_many(vec![TcpListener::bind(addr).await.unwrap()], router.clone())
+            .with_shutdown_timeout(Duration::from_secs(5))
+            .with_executor(TestExecutor::new());
+        let _ready =
+            serve_many(vec![TcpListener::bind(addr).await.unwrap()], router.clone()).ready();
     }
 
     async fn handler() {}
@@ -253,6 +270,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"Hello, World!");
+    }
+
+    // End-to-end coverage of the transactional multi-listener entry point
+    // re-exported as `axum::serve::serve_many`: both listeners serve the same
+    // `Router`, the readiness signal waits for the whole group, and the
+    // shutdown signal stops every listener and resolves the future.
+    #[crate::test]
+    async fn serve_many_router_over_tcp() {
+        let app = Router::new().route("/", get(|| async { "Hello, Many!" }));
+
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server =
+            serve_many(vec![listener1, listener2], app).with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            });
+        let mut ready: Ready = server.ready();
+        let server_task = tokio::spawn(server.into_future());
+
+        tokio::time::timeout(Duration::from_secs(10), ready.wait())
+            .await
+            .expect("multi-listener group did not become ready");
+
+        for addr in [addr1, addr2] {
+            let stream = TokioIo::new(TcpStream::connect(addr).await.unwrap());
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(stream).await.unwrap();
+            tokio::spawn(conn);
+
+            let request = Request::builder().body(Body::empty()).unwrap();
+            let response = sender.send_request(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let body = to_bytes(Body::new(response.into_body()), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], b"Hello, Many!");
+        }
+
+        shutdown_tx.send(()).unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .expect("serve_many future did not resolve after shutdown")
+            .expect("serve_many task panicked");
+        assert!(output.is_ok(), "serve_many returned an error: {output:?}");
+
+        for addr in [addr1, addr2] {
+            assert!(
+                TcpStream::connect(addr).await.is_err(),
+                "listener at {addr} still accepting after shutdown"
+            );
+        }
     }
 
     // `serve(listener, router)` used to run `self.clone().with_state(())` on

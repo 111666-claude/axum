@@ -531,6 +531,7 @@ where
             handle_connection(
                 &mut make_service,
                 std::future::pending(),
+                std::future::pending(),
                 &close_rx,
                 io,
                 remote_addr,
@@ -687,6 +688,7 @@ where
             handle_connection(
                 &mut make_service,
                 shutdown.child_token().cancelled_owned(),
+                std::future::pending(),
                 &close_rx,
                 io,
                 remote_addr,
@@ -770,9 +772,19 @@ where
     }
 }
 
-async fn handle_connection<L, M, S, B, E>(
+/// Drives one accepted connection until it finishes.
+///
+/// `graceful_shutdown` only asks the connection to stop accepting new requests
+/// and lets in-flight work finish (hyper's graceful shutdown). `force_shutdown`
+/// ends the connection immediately by dropping the connection future, which is
+/// used by a bounded shutdown when the drain grace period elapses. Passing
+/// [`std::future::pending`] for either keeps that trigger inactive, which is the
+/// behaviour of the single-listener [`serve`] paths.
+#[allow(clippy::too_many_arguments)] // one parameter per connection-handler dependency
+pub(crate) async fn handle_connection<L, M, S, B, E>(
     make_service: &mut M,
-    shutdown: impl Future<Output = ()> + Send + 'static,
+    graceful_shutdown: impl Future<Output = ()> + Send + 'static,
+    force_shutdown: impl Future<Output = ()> + Send + 'static,
     close_rx: &watch::Receiver<()>,
     io: <L as Listener>::Io,
     remote_addr: <L as Listener>::Addr,
@@ -826,7 +838,8 @@ async fn handle_connection<L, M, S, B, E>(
         builder.http2().enable_connect_protocol();
 
         let mut conn = pin!(builder.serve_connection_with_upgrades(io, hyper_service));
-        let mut signal_closed = pin!(shutdown.fuse());
+        let mut signal_closed = pin!(graceful_shutdown.fuse());
+        let mut force_closed = pin!(force_shutdown.fuse());
 
         // Age limit for the connection (with optional jitter). When it
         // elapses we start a graceful shutdown of this connection and re-arm the
@@ -843,7 +856,10 @@ async fn handle_connection<L, M, S, B, E>(
         loop {
             match select(
                 conn.as_mut(),
-                select(signal_closed.as_mut(), timer.as_mut()),
+                select(
+                    signal_closed.as_mut(),
+                    select(force_closed.as_mut(), timer.as_mut()),
+                ),
             )
             .await
             {
@@ -857,13 +873,17 @@ async fn handle_connection<L, M, S, B, E>(
                     trace!("signal received in task, starting graceful shutdown");
                     conn.as_mut().graceful_shutdown();
                 }
-                Either::Right((Either::Right(_), _)) if !age_fired => {
+                Either::Right((Either::Right((Either::Left(((), _)), _)), _)) => {
+                    trace!("force shutdown signal received, closing connection immediately");
+                    break;
+                }
+                Either::Right((Either::Right((Either::Right(((), _)), _)), _)) if !age_fired => {
                     age_fired = true;
                     trace!("max connection age reached, starting graceful shutdown");
                     conn.as_mut().graceful_shutdown();
                     timer.set(sleep_or_pending(grace));
                 }
-                Either::Right((Either::Right(_), _)) => {
+                Either::Right((Either::Right((Either::Right(((), _)), _)), _)) => {
                     trace!("max connection age grace period elapsed, closing connection");
                     break;
                 }
