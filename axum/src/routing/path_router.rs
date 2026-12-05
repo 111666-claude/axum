@@ -99,6 +99,14 @@ where
     }
 
     fn set_node(&mut self, path: &str, id: RouteId) -> Result<(), String> {
+        // Validate with the shared template grammar before touching the matcher,
+        // so invalid captures produce a locatable error (template/offset/
+        // segment/capture) instead of an opaque matcher rejection. The
+        // matchit insert below remains the authoritative matcher/conflict check.
+        if let Err(error) = axum_core::path_template::PathTemplate::parse(path) {
+            return Err(format!("Invalid route {path:?}: {error}"));
+        }
+
         let node = Arc::make_mut(&mut self.node);
 
         node.insert(path, id)

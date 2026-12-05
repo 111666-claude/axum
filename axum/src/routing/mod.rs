@@ -30,6 +30,7 @@ use tower_service::Service;
 
 pub mod future;
 pub mod method_routing;
+pub mod template;
 
 mod into_make_service;
 mod method_filter;
@@ -179,6 +180,41 @@ where
     pub fn route(self, path: &str, method_router: MethodRouter<S>) -> Self {
         tap_inner!(self, mut this => {
             panic_on_err!(this.path_router.route(path, method_router));
+        })
+    }
+
+    /// Fallible variant of [`Router::route`](Self::route).
+    ///
+    /// Instead of panicking on an invalid route template or a matcher
+    /// conflict, this returns a [`template::RouteTemplateError`] carrying the
+    /// locatable template validation error (template, byte offset, segment and
+    /// capture name). This is used by migration tooling that must validate a
+    /// complete route set before switching the default stack.
+    ///
+    /// Note that, like [`Router::route`](Self::route), route registration is
+    /// normally a programmer error and the panicking API remains the
+    /// recommended choice for application setup.
+    pub fn try_route(
+        self,
+        path: &str,
+        method_router: MethodRouter<S>,
+    ) -> Result<Self, template::RouteTemplateError> {
+        if let Err(error) = axum_core::path_template::PathTemplate::parse(path) {
+            return Err(template::RouteTemplateError::InvalidTemplate(error));
+        }
+
+        let mut inner = self.into_inner();
+        inner
+            .path_router
+            .route(path, method_router)
+            .map_err(|message| template::RouteTemplateError::Registration {
+                path: path.to_owned(),
+                message: message.into_owned(),
+            })?;
+
+        Ok(Self {
+            inner: Arc::new(inner),
+            finalized: false,
         })
     }
 

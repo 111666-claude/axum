@@ -77,14 +77,17 @@ pub mod protobuf;
 #[cfg(feature = "typed-routing")]
 #[doc(hidden)]
 pub mod __private {
-    use percent_encoding::{AsciiSet, CONTROLS};
-
     pub use percent_encoding::utf8_percent_encode;
 
-    // from https://github.com/servo/rust-url/blob/master/url/src/parser.rs
-    const FRAGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>').add(b'`');
-    const PATH: &AsciiSet = &FRAGMENT.add(b'#').add(b'?').add(b'{').add(b'}');
-    pub const PATH_SEGMENT: &AsciiSet = &PATH.add(b'/').add(b'%');
+    // The canonical path-template encoding rules live in `axum-core` and are
+    // shared by the `TypedPath` derive (code generation) and the runtime
+    // template renderer/router. These aliases keep generated code and any
+    // internal users on the same encode sets.
+    pub use axum_core::path_template::{
+        encode_catch_all_value as encode_path_catch_all,
+        encode_segment_value as encode_path_segment, CATCH_ALL_ENCODE_SET as PATH_CATCH_ALL,
+        SEGMENT_ENCODE_SET as PATH_SEGMENT,
+    };
 }
 
 #[cfg(test)]

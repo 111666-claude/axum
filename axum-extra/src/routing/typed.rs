@@ -517,4 +517,125 @@ mod tests {
 
         let _: Router = Router::new().typed_get(handler);
     }
+
+    #[derive(TypedPath, Deserialize)]
+    #[typed_path("/files/{*rest}")]
+    struct FilesPath {
+        rest: String,
+    }
+
+    #[derive(TypedPath, Deserialize)]
+    #[typed_path("/users/{id}")]
+    struct UserLink {
+        id: String,
+    }
+
+    #[test]
+    fn catch_all_generation_uses_shared_catch_all_encoding() {
+        // The catch-all encoder preserves `/` separators (unlike the segment
+        // encoder), so the generated URL keeps the multi-segment shape the
+        // catch-all matcher expects.
+        let path = FilesPath {
+            rest: "photos/a b.png".to_owned(),
+        };
+        assert_eq!(path.to_string(), "/files/photos/a%20b.png");
+
+        let uri = path.to_uri();
+        assert_eq!(uri.path(), "/files/photos/a%20b.png");
+
+        // The shared decode side recovers the original value.
+        let raw = uri.path().strip_prefix("/files/").unwrap();
+        assert_eq!(
+            axum::routing::template::decode_capture_value(raw).unwrap(),
+            "photos/a b.png"
+        );
+    }
+
+    #[test]
+    fn segment_generation_encodes_slashes() {
+        // A plain segment capture must encode `/` so the generated URL stays a
+        // single segment that matches `/users/{id}`.
+        let path = UserLink {
+            id: "a/b".to_owned(),
+        };
+        assert_eq!(path.to_string(), "/users/a%2Fb");
+        assert_eq!(path.to_uri().path(), "/users/a%2Fb");
+    }
+
+    async fn typed_user_show(UserLink { id }: UserLink) -> String {
+        format!("typed:{id}")
+    }
+
+    #[tokio::test]
+    async fn migration_router_coexists_with_typed_stack_and_rolls_back() {
+        use crate::routing::RouterExt;
+        use crate::test_helpers::TestClient;
+        use axum::routing::template::{
+            validate_templates, MigrationHandle, MigrationMode, MigrationRouter,
+            DEFAULT_DEGRADATION_HEADER, DEFAULT_VERSION_HEADER,
+        };
+
+        let legacy = axum::Router::new().route(
+            "/users/{id}",
+            axum::routing::get(
+                |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    format!("legacy:{id}")
+                },
+            ),
+        );
+        let typed = axum::Router::new().typed_get(typed_user_show);
+
+        let handle = MigrationHandle::new(MigrationMode::DualStack);
+        let app = MigrationRouter::new(legacy, typed).with_handle(handle.clone());
+        let client = TestClient::new(app);
+
+        // Unversioned default stays on the legacy string stack pre-commit.
+        let res = client.get("/users/alice").await;
+        assert_eq!(res.text().await, "legacy:alice");
+
+        // New typed clients opt in with the v2 marker.
+        let res = client
+            .get("/users/alice")
+            .header(DEFAULT_VERSION_HEADER, "v2")
+            .await;
+        assert_eq!(res.text().await, "typed:alice");
+
+        // Old v1 clients keep using the legacy stack.
+        let res = client
+            .get("/users/bob")
+            .header(DEFAULT_VERSION_HEADER, "1")
+            .await;
+        assert_eq!(res.text().await, "legacy:bob");
+
+        // Unknown versions explicitly degrade to legacy with a signal header.
+        let res = client
+            .get("/users/carol")
+            .header(DEFAULT_VERSION_HEADER, "v99")
+            .await;
+        let degraded = res
+            .headers()
+            .get(DEFAULT_DEGRADATION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        assert_eq!(res.text().await, "legacy:carol");
+        assert_eq!(degraded.as_deref(), Some("unknown-client-version"));
+
+        // Full validation then atomic commit switches the default.
+        let report = validate_templates(["/users/{id}"]);
+        assert!(report.is_valid());
+        handle.commit_typed_default(&report).unwrap();
+        let res = client.get("/users/dave").await;
+        assert_eq!(res.text().await, "typed:dave");
+
+        // Rollback is runtime and immediate; legacy default is restored while
+        // explicit v2 clients still reach the typed stack.
+        handle.rollback();
+        let res = client.get("/users/erin").await;
+        assert_eq!(res.text().await, "legacy:erin");
+        let res = client
+            .get("/users/frank")
+            .header(DEFAULT_VERSION_HEADER, "v2")
+            .await;
+        assert_eq!(res.text().await, "typed:frank");
+    }
 }

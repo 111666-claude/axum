@@ -105,7 +105,11 @@ fn expand_named_fields(
     rejection: Option<&syn::Path>,
 ) -> TokenStream {
     let format_str = format_str_from_path(segments);
-    let captures = captures_from_path(segments);
+    let bindings = capture_bindings(segments);
+    let capture_idents = bindings.iter().map(|binding| &binding.ident);
+    let encode_args = bindings
+        .iter()
+        .map(|binding| encode_arg(binding, path.span()));
 
     let typed_path_impl = quote_spanned! {path.span()=>
         #[automatically_derived]
@@ -120,16 +124,11 @@ fn expand_named_fields(
             #[allow(clippy::unnecessary_to_owned)]
             #[allow(clippy::implicit_clone)]
             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                let Self { #(#captures,)* } = self;
+                let Self { #(#capture_idents,)* } = self;
                 write!(
                     f,
                     #format_str,
-                    #(
-                        #captures = ::axum_extra::__private::utf8_percent_encode(
-                            &#captures.to_string(),
-                            ::axum_extra::__private::PATH_SEGMENT,
-                        )
-                    ),*
+                    #(#encode_args),*
                 )
             }
         }
@@ -173,13 +172,8 @@ fn expand_unnamed_fields(
     segments: &[Segment],
     rejection: Option<&syn::Path>,
 ) -> syn::Result<TokenStream> {
-    let num_captures = segments
-        .iter()
-        .filter(|segment| match segment {
-            Segment::Capture(_, _) => true,
-            Segment::Static(_) => false,
-        })
-        .count();
+    let bindings = capture_bindings(segments);
+    let num_captures = bindings.len();
     let num_fields = fields.unnamed.len();
     if num_fields != num_captures {
         return Err(syn::Error::new_spanned(
@@ -192,26 +186,21 @@ fn expand_unnamed_fields(
         ));
     }
 
-    let destructure_self = segments
-        .iter()
-        .filter_map(|segment| match segment {
-            Segment::Capture(capture, _) => Some(capture),
-            Segment::Static(_) => None,
-        })
-        .enumerate()
-        .map(|(idx, capture)| {
-            let idx = syn::Index {
-                index: idx as _,
-                span: Span::call_site(),
-            };
-            let capture = format_ident!("{}", capture, span = path.span());
-            quote_spanned! {path.span()=>
-                #idx: #capture,
-            }
-        });
+    let destructure_self = bindings.iter().enumerate().map(|(idx, binding)| {
+        let idx = syn::Index {
+            index: idx as _,
+            span: Span::call_site(),
+        };
+        let capture = &binding.ident;
+        quote_spanned! {path.span()=>
+            #idx: #capture,
+        }
+    });
 
     let format_str = format_str_from_path(segments);
-    let captures = captures_from_path(segments);
+    let encode_args = bindings
+        .iter()
+        .map(|binding| encode_arg(binding, path.span()));
 
     let typed_path_impl = quote_spanned! {path.span()=>
         #[automatically_derived]
@@ -230,12 +219,7 @@ fn expand_unnamed_fields(
                 write!(
                     f,
                     #format_str,
-                    #(
-                        #captures = ::axum_extra::__private::utf8_percent_encode(
-                            &#captures.to_string(),
-                            ::axum_extra::__private::PATH_SEGMENT,
-                        )
-                    ),*
+                    #(#encode_args),*
                 )
             }
         }
@@ -286,7 +270,7 @@ fn expand_unit_fields(
 ) -> syn::Result<TokenStream> {
     for segment in parse_path(path)? {
         match segment {
-            Segment::Capture(_, span) => {
+            Segment::Capture { span, .. } => {
                 return Err(syn::Error::new(
                     span,
                     "Typed paths for unit structs cannot contain captures",
@@ -361,35 +345,93 @@ fn format_str_from_path(segments: &[Segment]) -> String {
     segments
         .iter()
         .map(|segment| match segment {
-            Segment::Capture(capture, _) => format!("{{{capture}}}"),
+            Segment::Capture { name, .. } => format!("{{{name}}}"),
             Segment::Static(segment) => segment.to_owned(),
         })
         .collect()
 }
 
-fn captures_from_path(segments: &[Segment]) -> Vec<syn::Ident> {
+/// A capture binding used by the generated `Display` implementation.
+struct CaptureBinding {
+    ident: syn::Ident,
+    catch_all: bool,
+}
+
+fn capture_bindings(segments: &[Segment]) -> Vec<CaptureBinding> {
     segments
         .iter()
         .filter_map(|segment| match segment {
-            Segment::Capture(capture, span) => Some(format_ident!("{}", capture, span = *span)),
+            Segment::Capture {
+                name,
+                span,
+                catch_all,
+            } => Some(CaptureBinding {
+                ident: format_ident!("{}", name, span = *span),
+                catch_all: *catch_all,
+            }),
             Segment::Static(_) => None,
         })
-        .collect::<Vec<_>>()
+        .collect()
+}
+
+/// Build one `name = <shared encoder>(&name.to_string())` format argument.
+///
+/// The encoder is the same function the runtime template renderer uses, so
+/// generated URLs and request matching share encoding semantics. Catch-all
+/// captures preserve `/` separators; ordinary segment captures encode them.
+fn encode_arg(binding: &CaptureBinding, path_span: Span) -> TokenStream {
+    let ident = &binding.ident;
+    let encoder = if binding.catch_all {
+        quote!(::axum_extra::__private::encode_path_catch_all)
+    } else {
+        quote!(::axum_extra::__private::encode_path_segment)
+    };
+    quote_spanned! {path_span=>
+        #ident = #encoder(&#ident.to_string())
+    }
+}
+
+/// Map the shared, locatable template error onto the derive macro's established
+/// diagnostic wording.
+///
+/// The rich [`axum_core::path_template::TemplateError`] (with offset/segment/
+/// capture) is still available to runtime callers via `axum::routing::template`;
+/// here we keep the compile-time messages stable for existing UI tests.
+fn typed_path_error_message(error: &axum_core::path_template::TemplateError) -> String {
+    use axum_core::path_template::TemplateErrorKind;
+
+    match error.kind() {
+        TemplateErrorKind::EmptyTemplate => {
+            "paths must start with a `/`. Use \"/\" for root routes".to_owned()
+        }
+        TemplateErrorKind::MissingLeadingSlash => "paths must start with a `/`".to_owned(),
+        TemplateErrorKind::InvalidCaptureName { name, .. } => {
+            format!("Invalid capture name `{name}`: expected a Rust identifier")
+        }
+        TemplateErrorKind::MultipleCapturesInSegment { .. } => {
+            "Cannot have multiple path parameters in a single segment".to_owned()
+        }
+        TemplateErrorKind::CatchAllNotAtEnd { .. } | TemplateErrorKind::CatchAllEmptyName => {
+            "Wildcards must be at the end of the path".to_owned()
+        }
+        TemplateErrorKind::UnclosedCapture { .. }
+        | TemplateErrorKind::UnmatchedClosingBrace
+        | TemplateErrorKind::EmptyCaptureName
+        | TemplateErrorKind::UnsafeLegacyTemplate { .. } => "invalid capture in path".to_owned(),
+    }
 }
 
 fn parse_path(path: &LitStr) -> syn::Result<Vec<Segment>> {
     let value = path.value();
-    if value.is_empty() {
-        return Err(syn::Error::new_spanned(
-            path,
-            "paths must start with a `/`. Use \"/\" for root routes",
-        ));
-    } else if !path.value().starts_with('/') {
-        return Err(syn::Error::new_spanned(path, "paths must start with a `/`"));
-    }
 
-    validate_path_segments(&value, path)?;
+    // Compile-time templates and runtime parameters share the exact same
+    // validation rules: delegate to `axum-core`'s canonical parser/validator
+    // (also used by `axum::Router` registration and URL rendering).
+    axum_core::path_template::PathTemplate::parse_typed(&value)
+        .map_err(|error| syn::Error::new_spanned(path, typed_path_error_message(&error)))?;
 
+    // Shape the validated template into codegen segments. This scanner only
+    // partitions the template for `write!`; all validation happened above.
     let mut segments = Vec::new();
     let mut rest = value.as_str();
 
@@ -401,23 +443,20 @@ fn parse_path(path: &LitStr) -> syn::Result<Vec<Segment>> {
         rest = &rest[start + 1..];
 
         if let Some(end) = rest.find('}') {
-            let capture = &rest[..end];
-            if capture.is_empty() || capture.contains('{') {
-                return Err(syn::Error::new_spanned(path, "invalid capture in path"));
-            }
+            let raw_capture = &rest[..end];
+            let catch_all = raw_capture.starts_with('*');
+            let name = raw_capture.strip_prefix('*').unwrap_or(raw_capture);
 
-            let capture = capture.strip_prefix('*').unwrap_or(capture);
-            if syn::parse_str::<syn::Ident>(capture).map_or(true, |ident| ident != capture) {
-                return Err(syn::Error::new_spanned(
-                    path,
-                    format!("Invalid capture name `{capture}`: expected a Rust identifier"),
-                ));
-            }
-
-            segments.push(Segment::Capture(capture.to_owned(), path.span()));
+            segments.push(Segment::Capture {
+                name: name.to_owned(),
+                span: path.span(),
+                catch_all,
+            });
 
             rest = &rest[end + 1..];
         } else {
+            // Unreachable for a template that passed the shared parser; kept as
+            // a defensive fallback for the segment shaping.
             segments.push(Segment::Static(format!("{{{rest}")));
             rest = "";
         }
@@ -428,46 +467,6 @@ fn parse_path(path: &LitStr) -> syn::Result<Vec<Segment>> {
     }
 
     Ok(segments)
-}
-
-fn validate_path_segments(value: &str, path: &LitStr) -> syn::Result<()> {
-    let mut wildcard_seen = false;
-
-    for segment in value.split('/') {
-        if wildcard_seen {
-            return Err(syn::Error::new_spanned(
-                path,
-                "Wildcards must be at the end of the path",
-            ));
-        }
-
-        let mut capture_count = 0;
-        let mut rest = segment;
-        while let Some(start) = find_first_not_double(b'{', rest.as_bytes()) {
-            capture_count += 1;
-            rest = &rest[start + 1..];
-
-            if rest.starts_with('*') {
-                wildcard_seen = true;
-                // a wildcard capture must cover its entire segment
-                if start != 0 || rest.find('}') != Some(rest.len() - 1) {
-                    return Err(syn::Error::new_spanned(
-                        path,
-                        "Wildcards must be at the end of the path",
-                    ));
-                }
-            }
-        }
-
-        if capture_count > 1 {
-            return Err(syn::Error::new_spanned(
-                path,
-                "Cannot have multiple path parameters in a single segment",
-            ));
-        }
-    }
-
-    Ok(())
 }
 
 fn find_first_not_double(needle: u8, haystack: &[u8]) -> Option<usize> {
@@ -490,7 +489,11 @@ fn find_first_not_double(needle: u8, haystack: &[u8]) -> Option<usize> {
 }
 
 enum Segment {
-    Capture(String, Span),
+    Capture {
+        name: String,
+        span: Span,
+        catch_all: bool,
+    },
     Static(String),
 }
 

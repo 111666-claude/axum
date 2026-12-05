@@ -161,6 +161,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "mime",
+ "percent-encoding",
  "pin-project-lite",
  "serde",
  "sync_wrapper",
@@ -220,6 +221,7 @@ name = "axum-macros"
 version = "0.5.1"
 dependencies = [
  "axum",
+ "axum-core",
  "axum-extra",
  "proc-macro2",
  "quote",

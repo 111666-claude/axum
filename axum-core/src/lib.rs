@@ -25,6 +25,7 @@ pub use self::error::Error;
 
 pub mod body;
 pub mod extract;
+pub mod path_template;
 pub mod response;
 
 /// Alias for a type-erased error type.
